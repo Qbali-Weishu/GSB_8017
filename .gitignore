@@ -4,3 +4,7 @@ output_image_tile
 output_text_center
 output_text_tile
 test_pdfs
+output_v2_image_header
+output_v2_image_tile
+output_v2_text_tile
+output_v2_text_center

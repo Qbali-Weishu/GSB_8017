@@ -8,8 +8,11 @@ PDF批量水印工具
 import os
 import argparse
 import math
+import tempfile
+import hashlib
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict
+from dataclasses import dataclass
 
 from PyPDF2 import PdfReader, PdfWriter
 from reportlab.lib.pagesizes import letter, A4
@@ -17,6 +20,21 @@ from reportlab.lib.colors import Color
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
 from PIL import Image
+
+
+@dataclass
+class PageSize:
+    """页面尺寸"""
+    width: float
+    height: float
+    
+    def __hash__(self):
+        return hash((round(self.width, 2), round(self.height, 2)))
+    
+    def __eq__(self, other):
+        if not isinstance(other, PageSize):
+            return False
+        return abs(self.width - other.width) < 1 and abs(self.height - other.height) < 1
 
 
 class PDFWatermarker:
@@ -29,7 +47,9 @@ class PDFWatermarker:
                  opacity: float = 0.3,
                  rotation: float = 45,
                  font_size: int = 40,
-                 font_name: str = 'Helvetica'):
+                 font_name: str = 'Helvetica',
+                 tile_scale: float = 1.0,
+                 tile_spacing: float = 1.0):
         """
         初始化水印处理器
         
@@ -39,6 +59,8 @@ class PDFWatermarker:
             rotation: 旋转角度 (度)
             font_size: 字体大小
             font_name: 字体名称
+            tile_scale: 平铺时的缩放比例 (1.0 = 默认大小)
+            tile_spacing: 平铺时间距比例 (1.0 = 默认间距)
         """
         if position not in self.POSITIONS:
             raise ValueError(f"位置必须是: {self.POSITIONS}")
@@ -48,24 +70,91 @@ class PDFWatermarker:
         self.rotation = rotation
         self.font_size = font_size
         self.font_name = font_name
+        self.tile_scale = max(0.1, tile_scale)
+        self.tile_spacing = max(0.5, tile_spacing)
+        
+        self._watermark_cache: Dict[Tuple[PageSize, str], str] = {}
+        self._temp_files: list = []
+    
+    def _get_watermark_cache_key(self, page_size: PageSize, watermark_id: str) -> Tuple[PageSize, str]:
+        """
+        获取水印缓存的键
+        
+        Args:
+            page_size: 页面尺寸
+            watermark_id: 水印标识（文本或图片路径）
+            
+        Returns:
+            缓存键
+        """
+        return (page_size, watermark_id)
+    
+    def _create_temp_watermark_path(self) -> str:
+        """
+        创建临时水印文件路径
+        
+        Returns:
+            临时文件路径
+        """
+        fd, path = tempfile.mkstemp(suffix='.pdf', prefix='watermark_')
+        os.close(fd)
+        self._temp_files.append(path)
+        return path
+    
+    def _calculate_tile_coverage(self, 
+                                   page_width: float, 
+                                   page_height: float,
+                                   item_width: float,
+                                   item_height: float,
+                                   rotation: float) -> Tuple[int, int, float, float]:
+        """
+        计算平铺覆盖所需的数量和起始位置，确保无留白
+        
+        Args:
+            page_width: 页面宽度
+            page_height: 页面高度
+            item_width: 水印项宽度
+            item_height: 水印项高度
+            rotation: 旋转角度（度）
+            
+        Returns:
+            (列数, 行数, 起始X, 起始Y)
+        """
+        rad = math.radians(rotation)
+        
+        rotated_item_width = abs(item_width * math.cos(rad)) + abs(item_height * math.sin(rad))
+        rotated_item_height = abs(item_width * math.sin(rad)) + abs(item_height * math.cos(rad))
+        
+        spacing_x = rotated_item_width * self.tile_spacing
+        spacing_y = rotated_item_height * self.tile_spacing
+        
+        diag_length = math.sqrt(page_width ** 2 + page_height ** 2) * 1.5
+        
+        num_cols = int(diag_length / spacing_x) + 4
+        num_rows = int(diag_length / spacing_y) + 4
+        
+        start_x = -diag_length / 2
+        start_y = -diag_length / 2
+        
+        return num_cols, num_rows, start_x, start_y
     
     def create_text_watermark(self, 
                                text: str, 
-                               page_width: float, 
-                               page_height: float,
+                               page_size: PageSize,
                                output_path: str) -> str:
         """
         创建文本水印PDF
         
         Args:
             text: 水印文本
-            page_width: 页面宽度
-            page_height: 页面高度
+            page_size: 页面尺寸
             output_path: 输出水印PDF路径
             
         Returns:
             水印PDF路径
         """
+        page_width, page_height = page_size.width, page_size.height
+        
         c = canvas.Canvas(output_path, pagesize=(page_width, page_height))
         
         gray_color = Color(0.5, 0.5, 0.5, alpha=self.opacity)
@@ -86,36 +175,56 @@ class PDFWatermarker:
             c.drawCentredString(0, -text_height / 2, text)
             
         elif self.position == 'tile':
-            spacing_x = text_width + 100
-            spacing_y = text_height + 80
+            scaled_text_width = text_width * self.tile_scale
+            scaled_text_height = text_height * self.tile_scale
             
-            diag_length = math.sqrt(page_width ** 2 + page_height ** 2)
+            num_cols, num_rows, start_x, start_y = self._calculate_tile_coverage(
+                page_width, page_height,
+                scaled_text_width, scaled_text_height,
+                self.rotation
+            )
+            
+            spacing_x = scaled_text_width * self.tile_spacing + 50
+            spacing_y = scaled_text_height * self.tile_spacing + 40
+            
             center_x = page_width / 2
             center_y = page_height / 2
             
             c.translate(center_x, center_y)
             c.rotate(self.rotation)
             
-            num_cols = int(diag_length / spacing_x) + 2
-            num_rows = int(diag_length / spacing_y) + 2
+            scaled_font_size = int(self.font_size * self.tile_scale)
+            c.setFont(self.font_name, scaled_font_size)
             
             for row in range(-num_rows, num_rows + 1):
                 for col in range(-num_cols, num_cols + 1):
-                    x = col * spacing_x - diag_length / 2
-                    y = row * spacing_y - diag_length / 2
+                    x = col * spacing_x
+                    y = row * spacing_y
                     c.drawCentredString(x, y, text)
                     
         elif self.position == 'header':
-            c.setFont(self.font_name, self.font_size * 0.6)
+            c.setFont(self.font_name, int(self.font_size * 0.6))
             header_text = text
-            text_w = c.stringWidth(header_text, self.font_name, self.font_size * 0.6)
-            c.drawString((page_width - text_w) / 2, page_height - 50, header_text)
+            text_w = c.stringWidth(header_text, self.font_name, int(self.font_size * 0.6))
+            
+            center_x = page_width / 2
+            header_y = page_height - 50
+            
+            c.translate(center_x, header_y + int(self.font_size * 0.3))
+            c.rotate(self.rotation)
+            c.drawCentredString(0, 0, header_text)
             
         elif self.position == 'footer':
-            c.setFont(self.font_name, self.font_size * 0.6)
+            c.setFont(self.font_name, int(self.font_size * 0.6))
             footer_text = text
-            text_w = c.stringWidth(footer_text, self.font_name, self.font_size * 0.6)
-            c.drawString((page_width - text_w) / 2, 30, footer_text)
+            text_w = c.stringWidth(footer_text, self.font_name, int(self.font_size * 0.6))
+            
+            center_x = page_width / 2
+            footer_y = 30
+            
+            c.translate(center_x, footer_y + int(self.font_size * 0.3))
+            c.rotate(self.rotation)
+            c.drawCentredString(0, 0, footer_text)
         
         c.restoreState()
         c.save()
@@ -124,26 +233,31 @@ class PDFWatermarker:
     
     def create_image_watermark(self, 
                                 image_path: str, 
-                                page_width: float, 
-                                page_height: float,
+                                page_size: PageSize,
                                 output_path: str) -> str:
         """
         创建图片水印PDF
         
         Args:
             image_path: 图片路径
-            page_width: 页面宽度
-            page_height: 页面高度
+            page_size: 页面尺寸
             output_path: 输出水印PDF路径
             
         Returns:
             水印PDF路径
         """
+        page_width, page_height = page_size.width, page_size.height
+        
         with Image.open(image_path) as img:
             img_width, img_height = img.size
             
             if self.position == 'tile':
-                scale_factor = min(100 / img_width, 100 / img_height)
+                base_size = 100 * self.tile_scale
+                scale_factor = min(base_size / img_width, base_size / img_height)
+            elif self.position in ['header', 'footer']:
+                base_width = 80 * self.tile_scale
+                base_height = 40 * self.tile_scale
+                scale_factor = min(base_width / img_width, base_height / img_height)
             else:
                 max_dim = min(page_width * 0.6, page_height * 0.6)
                 scale_factor = min(max_dim / img_width, max_dim / img_height)
@@ -171,10 +285,15 @@ class PDFWatermarker:
                        mask='auto')
             
         elif self.position == 'tile':
-            spacing_x = wm_width + 50
-            spacing_y = wm_height + 50
+            num_cols, num_rows, start_x, start_y = self._calculate_tile_coverage(
+                page_width, page_height,
+                wm_width, wm_height,
+                self.rotation
+            )
             
-            diag_length = math.sqrt(page_width ** 2 + page_height ** 2)
+            spacing_x = wm_width * self.tile_spacing + 25
+            spacing_y = wm_height * self.tile_spacing + 25
+            
             center_x = page_width / 2
             center_y = page_height / 2
             
@@ -182,13 +301,10 @@ class PDFWatermarker:
             c.rotate(self.rotation)
             c.setFillAlpha(self.opacity)
             
-            num_cols = int(diag_length / spacing_x) + 3
-            num_rows = int(diag_length / spacing_y) + 3
-            
             for row in range(-num_rows, num_rows + 1):
                 for col in range(-num_cols, num_cols + 1):
-                    x = col * spacing_x - diag_length / 2
-                    y = row * spacing_y - diag_length / 2
+                    x = col * spacing_x
+                    y = row * spacing_y
                     c.drawImage(image_path, 
                                x - wm_width / 2, 
                                y - wm_height / 2,
@@ -198,30 +314,32 @@ class PDFWatermarker:
                                mask='auto')
                     
         elif self.position == 'header':
-            header_scale = min(80 / img_width, 40 / img_height)
-            header_w = img_width * header_scale
-            header_h = img_height * header_scale
+            center_x = page_width / 2
+            header_y = page_height - 60
             
+            c.translate(center_x, header_y + wm_height / 2)
+            c.rotate(self.rotation)
             c.setFillAlpha(self.opacity)
             c.drawImage(image_path,
-                       (page_width - header_w) / 2,
-                       page_height - 60,
-                       width=header_w,
-                       height=header_h,
+                       -wm_width / 2,
+                       -wm_height / 2,
+                       width=wm_width,
+                       height=wm_height,
                        preserveAspectRatio=True,
                        mask='auto')
             
         elif self.position == 'footer':
-            footer_scale = min(80 / img_width, 40 / img_height)
-            footer_w = img_width * footer_scale
-            footer_h = img_height * footer_scale
+            center_x = page_width / 2
+            footer_y = 20
             
+            c.translate(center_x, footer_y + wm_height / 2)
+            c.rotate(self.rotation)
             c.setFillAlpha(self.opacity)
             c.drawImage(image_path,
-                       (page_width - footer_w) / 2,
-                       20,
-                       width=footer_w,
-                       height=footer_h,
+                       -wm_width / 2,
+                       -wm_height / 2,
+                       width=wm_width,
+                       height=wm_height,
                        preserveAspectRatio=True,
                        mask='auto')
         
@@ -230,11 +348,42 @@ class PDFWatermarker:
         
         return output_path
     
+    def _get_or_create_watermark(self, 
+                                  page_size: PageSize,
+                                  watermark_text: Optional[str] = None,
+                                  watermark_image: Optional[str] = None) -> str:
+        """
+        获取或创建水印PDF（带缓存）
+        
+        Args:
+            page_size: 页面尺寸
+            watermark_text: 水印文本
+            watermark_image: 水印图片路径
+            
+        Returns:
+            水印PDF路径
+        """
+        watermark_id = watermark_text if watermark_text else watermark_image
+        cache_key = self._get_watermark_cache_key(page_size, watermark_id)
+        
+        if cache_key in self._watermark_cache:
+            return self._watermark_cache[cache_key]
+        
+        watermark_path = self._create_temp_watermark_path()
+        
+        if watermark_text:
+            self.create_text_watermark(watermark_text, page_size, watermark_path)
+        else:
+            self.create_image_watermark(watermark_image, page_size, watermark_path)
+        
+        self._watermark_cache[cache_key] = watermark_path
+        return watermark_path
+    
     def add_watermark_to_pdf(self, 
                               input_path: str, 
                               output_path: str,
                               watermark_text: Optional[str] = None,
-                              watermark_image: Optional[str] = None) -> None:
+                              watermark_image: Optional[str] = None) -> dict:
         """
         为单个PDF添加水印
         
@@ -243,6 +392,9 @@ class PDFWatermarker:
             output_path: 输出PDF路径
             watermark_text: 水印文本（与图片二选一）
             watermark_image: 水印图片路径（与文本二选一）
+            
+        Returns:
+            处理统计信息
         """
         if not watermark_text and not watermark_image:
             raise ValueError("必须提供水印文本或水印图片")
@@ -250,48 +402,52 @@ class PDFWatermarker:
         reader = PdfReader(input_path)
         writer = PdfWriter()
         
-        first_page = reader.pages[0]
-        page_width = float(first_page.mediabox.width)
-        page_height = float(first_page.mediabox.height)
+        total_pages = len(reader.pages)
+        unique_sizes = set()
+        reused_count = 0
+        created_count = 0
         
-        temp_watermark_pdf = "temp_watermark.pdf"
-        
-        try:
-            if watermark_text:
-                self.create_text_watermark(watermark_text, page_width, page_height, temp_watermark_pdf)
-            else:
-                self.create_image_watermark(watermark_image, page_width, page_height, temp_watermark_pdf)
+        for page_idx, page in enumerate(reader.pages):
+            page_width = float(page.mediabox.width)
+            page_height = float(page.mediabox.height)
+            page_size = PageSize(page_width, page_height)
             
-            watermark_reader = PdfReader(temp_watermark_pdf)
+            watermark_id = watermark_text if watermark_text else watermark_image
+            cache_key = self._get_watermark_cache_key(page_size, watermark_id)
+            
+            if cache_key in self._watermark_cache:
+                reused_count += 1
+            else:
+                created_count += 1
+            
+            unique_sizes.add(page_size)
+            
+            watermark_path = self._get_or_create_watermark(
+                page_size, watermark_text, watermark_image
+            )
+            
+            watermark_reader = PdfReader(watermark_path)
             watermark_page = watermark_reader.pages[0]
             
-            for page in reader.pages:
-                page_width = float(page.mediabox.width)
-                page_height = float(page.mediabox.height)
-                
-                if watermark_text:
-                    self.create_text_watermark(watermark_text, page_width, page_height, temp_watermark_pdf)
-                else:
-                    self.create_image_watermark(watermark_image, page_width, page_height, temp_watermark_pdf)
-                
-                watermark_reader = PdfReader(temp_watermark_pdf)
-                watermark_page = watermark_reader.pages[0]
-                
-                page.merge_page(watermark_page)
-                writer.add_page(page)
-            
-            with open(output_path, 'wb') as output_file:
-                writer.write(output_file)
-                
-        finally:
-            if os.path.exists(temp_watermark_pdf):
-                os.remove(temp_watermark_pdf)
+            page.merge_page(watermark_page)
+            writer.add_page(page)
+        
+        with open(output_path, 'wb') as output_file:
+            writer.write(output_file)
+        
+        return {
+            'total_pages': total_pages,
+            'unique_sizes': len(unique_sizes),
+            'watermarks_reused': reused_count,
+            'watermarks_created': created_count
+        }
     
     def batch_watermark(self, 
                          input_dir: str, 
                          output_dir: str,
                          watermark_text: Optional[str] = None,
-                         watermark_image: Optional[str] = None) -> int:
+                         watermark_image: Optional[str] = None,
+                         output_prefix: str = "watermarked_") -> int:
         """
         批量为目录下的PDF添加水印
         
@@ -300,6 +456,7 @@ class PDFWatermarker:
             output_dir: 输出目录
             watermark_text: 水印文本
             watermark_image: 水印图片路径
+            output_prefix: 输出文件名前缀
             
         Returns:
             处理的PDF数量
@@ -316,23 +473,61 @@ class PDFWatermarker:
             return 0
         
         count = 0
+        total_stats = {
+            'total_pages': 0,
+            'unique_sizes_total': 0,
+            'watermarks_reused': 0,
+            'watermarks_created': 0
+        }
+        
         for pdf_file in pdf_files:
-            output_file = output_path / f"watermarked_{pdf_file.name}"
-            print(f"处理中: {pdf_file.name} -> {output_file.name}")
+            if output_prefix:
+                output_filename = f"{output_prefix}{pdf_file.name}"
+            else:
+                output_filename = pdf_file.name
+                
+            output_file = output_path / output_filename
+            print(f"处理中: {pdf_file.name} -> {output_filename}")
             
             try:
-                self.add_watermark_to_pdf(
+                stats = self.add_watermark_to_pdf(
                     str(pdf_file), 
                     str(output_file),
                     watermark_text=watermark_text,
                     watermark_image=watermark_image
                 )
+                
+                total_stats['total_pages'] += stats['total_pages']
+                total_stats['unique_sizes_total'] += stats['unique_sizes']
+                total_stats['watermarks_reused'] += stats['watermarks_reused']
+                total_stats['watermarks_created'] += stats['watermarks_created']
+                
+                print(f"   统计: {stats['total_pages']} 页, "
+                      f"复用 {stats['watermarks_reused']} 次, "
+                      f"新建 {stats['watermarks_created']} 次")
+                
                 count += 1
             except Exception as e:
                 print(f"错误: 处理 {pdf_file.name} 时出错: {e}")
         
-        print(f"\n完成! 共处理 {count} 个PDF文件")
+        print(f"\n{'=' * 50}")
+        print(f"处理完成!")
+        print(f"共处理 {count} 个PDF文件, {total_stats['total_pages']} 页")
+        print(f"水印缓存: 新建 {total_stats['watermarks_created']} 次, 复用 {total_stats['watermarks_reused']} 次")
+        print(f"输出文件位于: {output_dir}")
+        
         return count
+    
+    def cleanup(self):
+        """清理临时文件"""
+        for temp_file in self._temp_files:
+            if os.path.exists(temp_file):
+                try:
+                    os.remove(temp_file)
+                except:
+                    pass
+        self._temp_files.clear()
+        self._watermark_cache.clear()
 
 
 def create_test_pdfs(output_dir: str, num_pages: int = 3) -> None:
@@ -386,16 +581,26 @@ def main():
         epilog='''
 使用示例:
   # 文本水印 - 居中
-  python pdf_watermark.py --input ./pdfs --output ./output --text "内部资料" --position center
+  python3 pdf_watermark.py --input ./pdfs --output ./output --text "内部资料" --position center
   
-  # 文本水印 - 平铺
-  python pdf_watermark.py --input ./pdfs --output ./output --text "机密文件" --position tile --opacity 0.2 --rotation 30
+  # 文本水印 - 平铺（自定义大小和间距）
+  python3 pdf_watermark.py --input ./pdfs --output ./output --text "机密文件" \
+    --position tile --opacity 0.2 --rotation 30 --tile-scale 1.5 --tile-spacing 1.2
   
-  # 图片水印 - 页眉
-  python pdf_watermark.py --input ./pdfs --output ./output --image ./logo.png --position header --opacity 0.4
+  # 图片水印 - 页眉（支持旋转）
+  python3 pdf_watermark.py --input ./pdfs --output ./output --image ./logo.png \
+    --position header --opacity 0.4 --rotation 15
+  
+  # 自定义输出文件名前缀
+  python3 pdf_watermark.py --input ./pdfs --output ./output --text "内部资料" \
+    --output-prefix "已加密_"
+  
+  # 无前缀（直接覆盖原文件名）
+  python3 pdf_watermark.py --input ./pdfs --output ./output --text "内部资料" \
+    --output-prefix ""
   
   # 创建测试PDF
-  python pdf_watermark.py --create-test --input ./test_pdfs
+  python3 pdf_watermark.py --create-test --input ./test_pdfs
         '''
     )
     
@@ -412,6 +617,12 @@ def main():
                        help='旋转角度 (default: 45)')
     parser.add_argument('--font-size', '-s', type=int, default=40,
                        help='字体大小 (default: 40)')
+    parser.add_argument('--tile-scale', type=float, default=1.0,
+                       help='平铺时的缩放比例 (default: 1.0)')
+    parser.add_argument('--tile-spacing', type=float, default=1.0,
+                       help='平铺时间距比例 (default: 1.0)')
+    parser.add_argument('--output-prefix', default='watermarked_',
+                       help='输出文件名前缀 (default: watermarked_, 空字符串表示无前缀)')
     parser.add_argument('--create-test', action='store_true',
                        help='创建测试PDF文件')
     
@@ -432,32 +643,45 @@ def main():
         position=args.position,
         opacity=args.opacity,
         rotation=args.rotation,
-        font_size=args.font_size
+        font_size=args.font_size,
+        tile_scale=args.tile_scale,
+        tile_spacing=args.tile_spacing
     )
     
-    print(f"=== PDF批量水印工具 ===")
-    print(f"输入目录: {args.input}")
-    print(f"输出目录: {output_dir}")
-    if args.text:
-        print(f"水印文本: {args.text}")
-    if args.image:
-        print(f"水印图片: {args.image}")
-    print(f"位置: {args.position}")
-    print(f"透明度: {args.opacity}")
-    print(f"旋转角度: {args.rotation}°")
-    if args.text:
-        print(f"字体大小: {args.font_size}")
-    print("")
-    
-    count = watermarker.batch_watermark(
-        args.input,
-        output_dir,
-        watermark_text=args.text,
-        watermark_image=args.image
-    )
-    
-    if count > 0:
-        print(f"\n输出文件位于: {output_dir}")
+    try:
+        print(f"{'=' * 50}")
+        print(f"PDF批量水印工具")
+        print(f"{'=' * 50}")
+        print(f"输入目录: {args.input}")
+        print(f"输出目录: {output_dir}")
+        if args.text:
+            print(f"水印文本: {args.text}")
+        if args.image:
+            print(f"水印图片: {args.image}")
+        print(f"位置: {args.position}")
+        print(f"透明度: {args.opacity}")
+        print(f"旋转角度: {args.rotation}°")
+        if args.text:
+            print(f"字体大小: {args.font_size}")
+        if args.position == 'tile':
+            print(f"平铺缩放: {args.tile_scale}x")
+            print(f"平铺间距: {args.tile_spacing}x")
+        if args.output_prefix:
+            print(f"输出前缀: '{args.output_prefix}'")
+        else:
+            print(f"输出前缀: (无)")
+        print("")
+        
+        count = watermarker.batch_watermark(
+            args.input,
+            output_dir,
+            watermark_text=args.text,
+            watermark_image=args.image,
+            output_prefix=args.output_prefix
+        )
+        
+    finally:
+        watermarker.cleanup()
 
 
 if __name__ == '__main__':
