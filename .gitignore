@@ -8,3 +8,6 @@ output_v2_image_header
 output_v2_image_tile
 output_v2_text_tile
 output_v2_text_center
+output_center
+output_font_test_auto
+output_font_test_custom

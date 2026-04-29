@@ -6,12 +6,13 @@ PDF批量水印工具
 """
 
 import os
+import sys
 import argparse
 import math
 import tempfile
 import hashlib
 from pathlib import Path
-from typing import Tuple, Optional, Dict
+from typing import Tuple, Optional, Dict, List
 from dataclasses import dataclass
 
 from PyPDF2 import PdfReader, PdfWriter
@@ -19,7 +20,113 @@ from reportlab.lib.pagesizes import letter, A4
 from reportlab.lib.colors import Color
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import inch
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
 from PIL import Image
+
+
+DEFAULT_CN_FONT_PATHS = [
+    '/System/Library/Fonts/PingFang.ttc',
+    '/System/Library/Fonts/STHeiti Light.ttc',
+    '/Library/Fonts/Microsoft YaHei.ttf',
+    '/Library/Fonts/SimHei.ttf',
+    'C:/Windows/Fonts/msyh.ttc',
+    'C:/Windows/Fonts/simhei.ttf',
+    '/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf',
+    '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+]
+
+CUSTOM_FONT_NAME = 'CustomCNFont'
+REGISTERED_FONTS = set()
+
+
+def find_default_cn_font() -> Optional[str]:
+    """
+    查找系统中可用的中文字体
+    
+    Returns:
+        字体文件路径或None
+    """
+    for font_path in DEFAULT_CN_FONT_PATHS:
+        if os.path.exists(font_path):
+            return font_path
+    
+    search_paths = []
+    if sys.platform == 'darwin':
+        search_paths = [
+            '/System/Library/Fonts',
+            '/Library/Fonts',
+            os.path.expanduser('~/Library/Fonts'),
+        ]
+    elif sys.platform == 'win32':
+        search_paths = ['C:/Windows/Fonts']
+    else:
+        search_paths = [
+            '/usr/share/fonts',
+            '/usr/local/share/fonts',
+            os.path.expanduser('~/.fonts'),
+        ]
+    
+    for search_path in search_paths:
+        if not os.path.exists(search_path):
+            continue
+        for root, dirs, files in os.walk(search_path):
+            for file in files:
+                file_lower = file.lower()
+                if any(cn in file_lower for cn in ['pingfang', 'yahei', 'simhei', 'stkaiti', 'simsun', 'notosanscjk', 'droidsansfallback']):
+                    return os.path.join(root, file)
+    
+    return None
+
+
+def register_font(font_path: str) -> str:
+    """
+    注册字体到reportlab
+    
+    Args:
+        font_path: 字体文件路径
+        
+    Returns:
+        注册后的字体名称
+    """
+    global REGISTERED_FONTS
+    
+    if font_path in REGISTERED_FONTS:
+        return CUSTOM_FONT_NAME
+    
+    if not os.path.exists(font_path):
+        raise FileNotFoundError(f"字体文件不存在: {font_path}")
+    
+    try:
+        font = TTFont(CUSTOM_FONT_NAME, font_path)
+        pdfmetrics.registerFont(font)
+        REGISTERED_FONTS.add(font_path)
+        return CUSTOM_FONT_NAME
+    except Exception as e:
+        raise RuntimeError(f"注册字体失败: {font_path}, 错误: {e}")
+
+
+def get_font_info(font_path: str) -> dict:
+    """
+    获取字体信息
+    
+    Args:
+        font_path: 字体文件路径
+        
+    Returns:
+        字体信息字典
+    """
+    try:
+        with Image.open(font_path) if False else None:
+            pass
+    except:
+        pass
+    
+    return {
+        'path': font_path,
+        'exists': os.path.exists(font_path),
+        'size': os.path.getsize(font_path) if os.path.exists(font_path) else 0,
+    }
 
 
 @dataclass
@@ -48,6 +155,7 @@ class PDFWatermarker:
                  rotation: float = 45,
                  font_size: int = 40,
                  font_name: str = 'Helvetica',
+                 font_path: Optional[str] = None,
                  tile_scale: float = 1.0,
                  tile_spacing: float = 1.0):
         """
@@ -58,7 +166,8 @@ class PDFWatermarker:
             opacity: 透明度 (0.0 - 1.0)
             rotation: 旋转角度 (度)
             font_size: 字体大小
-            font_name: 字体名称
+            font_name: 字体名称（reportlab内置字体名）
+            font_path: 自定义字体文件路径（优先使用，支持中文）
             tile_scale: 平铺时的缩放比例 (1.0 = 默认大小)
             tile_spacing: 平铺时间距比例 (1.0 = 默认间距)
         """
@@ -70,11 +179,41 @@ class PDFWatermarker:
         self.rotation = rotation
         self.font_size = font_size
         self.font_name = font_name
+        self.font_path = font_path
         self.tile_scale = max(0.1, tile_scale)
         self.tile_spacing = max(0.5, tile_spacing)
         
         self._watermark_cache: Dict[Tuple[PageSize, str], str] = {}
         self._temp_files: list = []
+        self._font_registered = False
+        self._actual_font_name = font_name
+        
+        self._init_font()
+    
+    def _init_font(self) -> None:
+        """初始化字体：优先使用用户指定的，然后自动检测中文字体，最后回退到默认"""
+        font_to_use = None
+        
+        if self.font_path:
+            font_to_use = self.font_path
+            print(f"使用用户指定字体: {self.font_path}")
+        else:
+            default_cn_font = find_default_cn_font()
+            if default_cn_font:
+                font_to_use = default_cn_font
+                print(f"自动检测到中文字体: {default_cn_font}")
+        
+        if font_to_use:
+            try:
+                registered_name = register_font(font_to_use)
+                self._actual_font_name = registered_name
+                self._font_registered = True
+                print(f"字体注册成功: {font_to_use}")
+            except Exception as e:
+                print(f"警告: 字体注册失败 ({font_to_use}): {e}")
+                print(f"将使用默认字体: {self.font_name}")
+        else:
+            print(f"未检测到中文字体，使用默认字体: {self.font_name}")
     
     def _get_watermark_cache_key(self, page_size: PageSize, watermark_id: str) -> Tuple[PageSize, str]:
         """
@@ -159,9 +298,9 @@ class PDFWatermarker:
         
         gray_color = Color(0.5, 0.5, 0.5, alpha=self.opacity)
         c.setFillColor(gray_color)
-        c.setFont(self.font_name, self.font_size)
+        c.setFont(self._actual_font_name, self.font_size)
         
-        text_width = c.stringWidth(text, self.font_name, self.font_size)
+        text_width = c.stringWidth(text, self._actual_font_name, self.font_size)
         text_height = self.font_size
         
         c.saveState()
@@ -194,7 +333,7 @@ class PDFWatermarker:
             c.rotate(self.rotation)
             
             scaled_font_size = int(self.font_size * self.tile_scale)
-            c.setFont(self.font_name, scaled_font_size)
+            c.setFont(self._actual_font_name, scaled_font_size)
             
             for row in range(-num_rows, num_rows + 1):
                 for col in range(-num_cols, num_cols + 1):
@@ -203,9 +342,9 @@ class PDFWatermarker:
                     c.drawCentredString(x, y, text)
                     
         elif self.position == 'header':
-            c.setFont(self.font_name, int(self.font_size * 0.6))
+            c.setFont(self._actual_font_name, int(self.font_size * 0.6))
             header_text = text
-            text_w = c.stringWidth(header_text, self.font_name, int(self.font_size * 0.6))
+            text_w = c.stringWidth(header_text, self._actual_font_name, int(self.font_size * 0.6))
             
             center_x = page_width / 2
             header_y = page_height - 50
@@ -215,9 +354,9 @@ class PDFWatermarker:
             c.drawCentredString(0, 0, header_text)
             
         elif self.position == 'footer':
-            c.setFont(self.font_name, int(self.font_size * 0.6))
+            c.setFont(self._actual_font_name, int(self.font_size * 0.6))
             footer_text = text
-            text_w = c.stringWidth(footer_text, self.font_name, int(self.font_size * 0.6))
+            text_w = c.stringWidth(footer_text, self._actual_font_name, int(self.font_size * 0.6))
             
             center_x = page_width / 2
             footer_y = 30
@@ -580,8 +719,12 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''
 使用示例:
-  # 文本水印 - 居中
+  # 文本水印 - 居中（自动检测中文字体）
   python3 pdf_watermark.py --input ./pdfs --output ./output --text "内部资料" --position center
+  
+  # 使用自定义字体文件（支持中文）
+  python3 pdf_watermark.py --input ./pdfs --output ./output --text "内部资料" \
+    --font "/System/Library/Fonts/PingFang.ttc"
   
   # 文本水印 - 平铺（自定义大小和间距）
   python3 pdf_watermark.py --input ./pdfs --output ./output --text "机密文件" \
@@ -617,6 +760,7 @@ def main():
                        help='旋转角度 (default: 45)')
     parser.add_argument('--font-size', '-s', type=int, default=40,
                        help='字体大小 (default: 40)')
+    parser.add_argument('--font', '-f', help='自定义字体文件路径（支持中文，如 PingFang.ttc、msyh.ttc 等）')
     parser.add_argument('--tile-scale', type=float, default=1.0,
                        help='平铺时的缩放比例 (default: 1.0)')
     parser.add_argument('--tile-spacing', type=float, default=1.0,
@@ -644,6 +788,7 @@ def main():
         opacity=args.opacity,
         rotation=args.rotation,
         font_size=args.font_size,
+        font_path=args.font,
         tile_scale=args.tile_scale,
         tile_spacing=args.tile_spacing
     )
@@ -663,6 +808,8 @@ def main():
         print(f"旋转角度: {args.rotation}°")
         if args.text:
             print(f"字体大小: {args.font_size}")
+            if watermarker._font_registered:
+                print(f"使用字体: {watermarker.font_path or '自动检测'}")
         if args.position == 'tile':
             print(f"平铺缩放: {args.tile_scale}x")
             print(f"平铺间距: {args.tile_spacing}x")
